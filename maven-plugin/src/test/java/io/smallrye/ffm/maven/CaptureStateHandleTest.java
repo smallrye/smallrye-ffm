@@ -4,6 +4,15 @@ import static java.lang.constant.ConstantDescs.CD_void;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.classfile.Annotation;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.attribute.MethodParameterInfo;
+import java.lang.classfile.attribute.MethodParametersAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
+import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DynamicConstantDesc;
 import java.lang.constant.MethodTypeDesc;
@@ -18,16 +27,6 @@ import java.util.stream.IntStream;
 import org.apache.maven.plugin.logging.SystemStreamLog;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
-import io.smallrye.classfile.Annotation;
-import io.smallrye.classfile.ClassFile;
-import io.smallrye.classfile.ClassModel;
-import io.smallrye.classfile.CodeModel;
-import io.smallrye.classfile.MethodModel;
-import io.smallrye.classfile.attribute.MethodParameterInfo;
-import io.smallrye.classfile.attribute.MethodParametersAttribute;
-import io.smallrye.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
-import io.smallrye.classfile.instruction.ConstantInstruction;
 
 /**
  * Verifies the {@code Bootstraps.callStateHandle} constant names emitted for call-state consumers.

@@ -6,6 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleParameterAnnotationsAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Field;
@@ -18,13 +25,6 @@ import org.apache.maven.plugin.MojoFailureException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import io.smallrye.classfile.Annotation;
-import io.smallrye.classfile.AnnotationElement;
-import io.smallrye.classfile.AnnotationValue;
-import io.smallrye.classfile.ClassFile;
-import io.smallrye.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
-import io.smallrye.classfile.attribute.RuntimeInvisibleParameterAnnotationsAttribute;
-
 /**
  * The transform goal registers the downcall shapes it links in a GraalVM native metadata file.
  */
@@ -35,6 +35,11 @@ public final class GraalVMNativeMetadataTest {
     private static final Annotation LINK = Annotation.of(ClassDesc.of("io.smallrye.ffm.Link"));
     private static final Annotation CRITICAL = Annotation.of(ClassDesc.of("io.smallrye.ffm.Critical"));
     private static final Annotation VARIADIC = Annotation.of(ClassDesc.of("io.smallrye.ffm.Variadic"));
+    private static final Annotation STRUCT = Annotation.of(ClassDesc.of("io.smallrye.ffm.Struct"));
+    private static final Annotation UNION = Annotation.of(ClassDesc.of("io.smallrye.ffm.Union"));
+    private static final Annotation BY_VALUE = Annotation.of(ClassDesc.of("io.smallrye.ffm.ByValue"));
+    private static final Annotation RETURN = Annotation.of(ClassDesc.of("io.smallrye.ffm.Return"));
+    private static final ClassDesc CD_ARENA = ClassDesc.of("java.lang.foreign.Arena");
 
     private static final String EXPECTED = """
             {
@@ -145,6 +150,85 @@ public final class GraalVMNativeMetadataTest {
                 GraalVMNativeMetadata.entries("(csc)uc"));
     }
 
+    @Test
+    public void testByValueStructUnionAndReturnMetadata() throws Exception {
+        // Pair: { int first; long second; } -> struct(jint, padding(4), jlong)
+        ClassDesc pair = ClassDesc.of("org.example.Pair");
+        byte[] pairBytes = ClassFile.of().build(pair, zb -> {
+            zb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(STRUCT)));
+            zb.withField("first", CD_int, ClassFile.ACC_PUBLIC);
+            zb.withField("second", CD_long, ClassFile.ACC_PUBLIC);
+        });
+        // U: union { byte b; int i; } -> union(jbyte, jint)
+        ClassDesc u = ClassDesc.of("org.example.U");
+        byte[] uBytes = ClassFile.of().build(u, zb -> {
+            zb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(UNION)));
+            zb.withField("b", CD_byte, ClassFile.ACC_PUBLIC);
+            zb.withField("i", CD_int, ClassFile.ACC_PUBLIC);
+        });
+        // ClongPair: { int a; @As(stdc_long) long b; } -> differs between LP64 (padding(4)) and LLP64 Windows (no padding)
+        ClassDesc clPair = ClassDesc.of("org.example.ClongPair");
+        byte[] clBytes = ClassFile.of().build(clPair, zb -> {
+            zb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(STRUCT)));
+            zb.withField("a", CD_int, ClassFile.ACC_PUBLIC);
+            zb.withField("b", CD_long, fb -> {
+                fb.withFlags(ClassFile.ACC_PUBLIC);
+                fb.with(java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute.of(List.of(
+                        java.lang.classfile.TypeAnnotation.of(
+                                java.lang.classfile.TypeAnnotation.TargetInfo.ofField(),
+                                List.of(),
+                                as("stdc_long")))));
+            });
+        });
+        Path pkg = Files.createDirectories(dir.resolve("org/example"));
+        Files.write(pkg.resolve("Pair.class"), pairBytes);
+        Files.write(pkg.resolve("U.class"), uBytes);
+        Files.write(pkg.resolve("ClongPair.class"), clBytes);
+
+        byte[] natives = ClassFile.of().build(ClassDesc.of("org.example.StructNatives"), zb -> {
+            zb.withMethod("takePair", MethodTypeDesc.of(pair, pair, CD_ARENA),
+                    ClassFile.ACC_STATIC | ClassFile.ACC_NATIVE, mb -> {
+                        mb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(LINK)));
+                        mb.with(java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute.of(List.of(
+                                java.lang.classfile.TypeAnnotation.of(
+                                        java.lang.classfile.TypeAnnotation.TargetInfo.ofMethodReturn(),
+                                        List.of(), BY_VALUE),
+                                java.lang.classfile.TypeAnnotation.of(
+                                        java.lang.classfile.TypeAnnotation.TargetInfo.ofMethodFormalParameter(0),
+                                        List.of(), BY_VALUE))));
+                    });
+            zb.withMethod("intoUnion", MethodTypeDesc.of(CD_void, u),
+                    ClassFile.ACC_STATIC | ClassFile.ACC_NATIVE, mb -> {
+                        mb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(LINK)));
+                        mb.with(RuntimeInvisibleParameterAnnotationsAttribute.of(List.of(List.of(RETURN))));
+                    });
+            zb.withMethod("takeClongPair", MethodTypeDesc.of(CD_void, clPair),
+                    ClassFile.ACC_STATIC | ClassFile.ACC_NATIVE, mb -> {
+                        mb.with(RuntimeInvisibleAnnotationsAttribute.of(List.of(LINK)));
+                        mb.with(java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute.of(List.of(
+                                java.lang.classfile.TypeAnnotation.of(
+                                        java.lang.classfile.TypeAnnotation.TargetInfo.ofMethodFormalParameter(0),
+                                        List.of(), BY_VALUE))));
+                    });
+        });
+        Files.write(pkg.resolve("StructNatives.class"), natives);
+
+        transform(true);
+        String json = Files.readString(metadataFile());
+        assertTrue(json.contains(
+                "{\"returnType\": \"struct(jint, padding(4), jlong)\", \"parameterTypes\": [\"struct(jint, padding(4), jlong)\"]}"),
+                json);
+        assertTrue(json.contains("{\"returnType\": \"union(jbyte, jint)\", \"parameterTypes\": []}"), json);
+        assertTrue(json.contains("{\"returnType\": \"void\", \"parameterTypes\": [\"struct(jint, padding(4), long)\"]}"),
+                json);
+        assertTrue(json.contains("{\"returnType\": \"void\", \"parameterTypes\": [\"struct(jint, long)\"]}"), json);
+
+        // Incremental re-transform preserves metadata
+        Files.delete(metadataFile());
+        transform(true);
+        assertEquals(json, Files.readString(metadataFile()));
+    }
+
     private Path metadataFile() {
         return dir.resolve("META-INF/native-image/org.example/natives/smallrye-ffm/reachability-metadata.json");
     }
@@ -202,7 +286,7 @@ public final class GraalVMNativeMetadataTest {
                 AnnotationElement.of("value", AnnotationValue.ofEnum(CD_AsType, type)));
     }
 
-    private static void method(io.smallrye.classfile.ClassBuilder zb, String name, MethodTypeDesc type,
+    private static void method(ClassBuilder zb, String name, MethodTypeDesc type,
             List<Annotation> annotations, List<List<Annotation>> paramAnnotations) {
         zb.withMethod(name, type, ClassFile.ACC_STATIC | ClassFile.ACC_NATIVE, mb -> {
             mb.with(RuntimeInvisibleAnnotationsAttribute.of(annotations));
