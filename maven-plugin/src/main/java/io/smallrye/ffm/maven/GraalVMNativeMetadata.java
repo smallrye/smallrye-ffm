@@ -1,19 +1,22 @@
 package io.smallrye.ffm.maven;
 
 import java.io.IOException;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
+import java.lang.constant.ConstantDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.DynamicConstantDesc;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-
-import io.smallrye.classfile.ClassModel;
-import io.smallrye.classfile.CodeElement;
-import io.smallrye.classfile.MethodModel;
-import io.smallrye.classfile.instruction.InvokeDynamicInstruction;
 
 /**
  * The GraalVM native image reachability metadata for the downcalls linked by transformed classes.
@@ -55,7 +58,7 @@ final class GraalVMNativeMetadata {
                     if (ce instanceof InvokeDynamicInstruction idi
                             && idi.bootstrapMethod().owner().descriptorString().equals("L" + BOOTSTRAPS + ";")
                             && idi.bootstrapMethod().methodName().equals("downcall")) {
-                        downcalls.addAll(entries(idi.name().stringValue()));
+                        downcalls.addAll(entries(idi.name().stringValue(), idi.bootstrapArgs()));
                     }
                 }
             });
@@ -118,12 +121,51 @@ final class GraalVMNativeMetadata {
      * @return the JSON entries (one, or two if the descriptor uses the C {@code char} type)
      */
     static List<String> entries(String desc) {
-        String signedChar = entry(desc, "jbyte");
-        String unsignedChar = entry(desc, "jint");
-        return signedChar.equals(unsignedChar) ? List.of(signedChar) : List.of(signedChar, unsignedChar);
+        return entries(desc, List.of());
     }
 
-    private static String entry(String desc, String charLayout) {
+    /**
+     * Get the {@code foreign.downcalls} entries for a downcall descriptor and its {@code Bootstraps.downcall}
+     * {@code GroupLayout} bootstrap arguments.
+     *
+     * @param desc the downcall descriptor (must not be {@code null})
+     * @param bootstrapArgs the bootstrap arguments supplying {@code GroupLayout} descriptors for {@code 'G'} entries
+     * @return the deduplicated JSON entries
+     */
+    static List<String> entries(String desc, List<ConstantDesc> bootstrapArgs) {
+        if (desc.indexOf('G') < 0) {
+            String signedChar = entry(desc, "jbyte", List.of());
+            String unsignedChar = entry(desc, "jint", List.of());
+            return signedChar.equals(unsignedChar) ? List.of(signedChar) : List.of(signedChar, unsignedChar);
+        }
+        Set<String> result = new LinkedHashSet<>();
+        boolean[] long64Choices = { true, false };
+        int[] wcharChoices = { 4, 2 };
+        String[] charChoices = { "jbyte", "jint" };
+        for (int p = 0; p < 2; p++) {
+            boolean longIs64Bit = long64Choices[p];
+            int wcharBytes = wcharChoices[p];
+            List<List<String>> perArgLayouts = new ArrayList<>(bootstrapArgs.size());
+            for (ConstantDesc arg : bootstrapArgs) {
+                List<ResolvedLayout> resolved = resolveLayoutVariants(arg, longIs64Bit, wcharBytes);
+                List<String> exprs = new ArrayList<>(resolved.size());
+                for (ResolvedLayout rl : resolved) {
+                    if (!exprs.contains(rl.expr())) {
+                        exprs.add(rl.expr());
+                    }
+                }
+                perArgLayouts.add(exprs);
+            }
+            for (List<String> combo : cartesian(perArgLayouts)) {
+                for (String charLayout : charChoices) {
+                    result.add(entry(desc, charLayout, combo));
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static String entry(String desc, String charLayout, List<String> groupLayouts) {
         boolean capture = false;
         int critical = -1;
         int i = 0;
@@ -140,18 +182,31 @@ final class GraalVMNativeMetadata {
             }
         }
         int firstVariadic = -1;
+        int gIdx = 0;
         List<String> params = new ArrayList<>();
         while (desc.charAt(i) != ')') {
             if (desc.charAt(i) == '~') {
                 firstVariadic = params.size();
                 i++;
             } else {
-                params.add(layout(desc, i, firstVariadic != -1, charLayout));
+                params.add(desc.charAt(i) == 'G'
+                        ? groupLayouts.get(gIdx++)
+                        : layout(desc, i, firstVariadic != -1, charLayout));
                 i += desc.charAt(i) == 'u' || desc.charAt(i) == 's' ? 2 : 1;
             }
         }
         i++;
-        String ret = desc.charAt(i) == 'V' ? "void" : layout(desc, i, false, charLayout);
+        String ret;
+        if (desc.charAt(i) == 'V') {
+            ret = "void";
+        } else if (desc.charAt(i) == 'G') {
+            ret = groupLayouts.get(gIdx++);
+        } else {
+            ret = layout(desc, i, false, charLayout);
+        }
+        if (gIdx != groupLayouts.size()) {
+            throw invalid(desc);
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("{\"returnType\": \"").append(ret).append("\", \"parameterTypes\": [");
         for (int j = 0; j < params.size(); j++) {
@@ -209,6 +264,355 @@ final class GraalVMNativeMetadata {
             case 'D' -> "jdouble";
             default -> throw invalid(desc);
         };
+    }
+
+    private record ResolvedLayout(String expr, long size, long align) {
+    }
+
+    private static List<ResolvedLayout> resolveLayoutVariants(ConstantDesc cd, boolean longIs64Bit, int wcharBytes) {
+        if (!(cd instanceof DynamicConstantDesc<?> dcd)) {
+            throw new IllegalArgumentException("Expected DynamicConstantDesc for GroupLayout, got " + cd);
+        }
+        String owner = dcd.bootstrapMethod().owner().descriptorString();
+        String name = dcd.bootstrapMethod().methodName();
+        if (!("L" + BOOTSTRAPS + ";").equals(owner)) {
+            throw new IllegalArgumentException("Unsupported layout bootstrap: " + dcd.bootstrapMethod());
+        }
+        ConstantDesc[] args = dcd.bootstrapArgs();
+        return switch (name) {
+            case "storageLayout" -> {
+                String asTypeName = (String) args[0];
+                long explicitAlign = args.length > 1 ? ((Number) args[1]).longValue() : -1L;
+                ResolvedLayout base = storageLayout(asTypeName, longIs64Bit, wcharBytes);
+                if (explicitAlign > 0L && explicitAlign != base.align()) {
+                    yield List.of(new ResolvedLayout("align(" + explicitAlign + ", " + base.expr() + ")",
+                            base.size(), explicitAlign));
+                }
+                yield List.of(base);
+            }
+            case "valueLayout" -> List.of(valueLayout((String) args[0], longIs64Bit, wcharBytes));
+            case "paddingLayout" -> {
+                long sz = ((Number) args[0]).longValue();
+                yield List.of(new ResolvedLayout("padding(" + sz + ")", sz, 1L));
+            }
+            case "sequenceLayout" -> {
+                long count = ((Number) args[0]).longValue();
+                List<ResolvedLayout> elems = resolveLayoutVariants(args[1], longIs64Bit, wcharBytes);
+                List<ResolvedLayout> out = new ArrayList<>(elems.size());
+                for (ResolvedLayout el : elems) {
+                    out.add(new ResolvedLayout("sequence(" + count + ", " + el.expr() + ")",
+                            count * el.size(), el.align()));
+                }
+                yield out;
+            }
+            case "naturalStructLayout" -> {
+                List<List<ResolvedLayout>> memberChoices = new ArrayList<>(args.length);
+                for (ConstantDesc a : args) {
+                    memberChoices.add(resolveLayoutVariants(a, longIs64Bit, wcharBytes));
+                }
+                List<ResolvedLayout> out = new ArrayList<>();
+                for (List<ResolvedLayout> members : cartesian(memberChoices)) {
+                    out.add(buildNaturalStruct(members));
+                }
+                yield out;
+            }
+            case "naturalUnionLayout" -> {
+                List<List<ResolvedLayout>> memberChoices = new ArrayList<>(args.length);
+                for (ConstantDesc a : args) {
+                    memberChoices.add(resolveLayoutVariants(a, longIs64Bit, wcharBytes));
+                }
+                List<ResolvedLayout> out = new ArrayList<>();
+                for (List<ResolvedLayout> members : cartesian(memberChoices)) {
+                    out.add(buildUnion(members, -1L, -1L));
+                }
+                yield out;
+            }
+            case "externalStructLayout" -> {
+                long explicitSize = ((Number) args[0]).longValue();
+                long explicitAlign = ((Number) args[1]).longValue();
+                int pairCount = (args.length - 2) / 2;
+                long[] offsets = new long[pairCount];
+                List<List<ResolvedLayout>> memberChoices = new ArrayList<>(pairCount);
+                for (int j = 0; j < pairCount; j++) {
+                    offsets[j] = ((Number) args[2 + j * 2]).longValue();
+                    memberChoices.add(resolveLayoutVariants(args[2 + j * 2 + 1], longIs64Bit, wcharBytes));
+                }
+                List<ResolvedLayout> out = new ArrayList<>();
+                for (List<ResolvedLayout> members : cartesian(memberChoices)) {
+                    out.add(buildExternalStruct(explicitSize, explicitAlign, offsets, members));
+                }
+                yield out;
+            }
+            case "externalUnionLayout" -> {
+                long explicitSize = ((Number) args[0]).longValue();
+                long explicitAlign = ((Number) args[1]).longValue();
+                List<List<ResolvedLayout>> memberChoices = new ArrayList<>(args.length - 2);
+                for (int j = 2; j < args.length; j++) {
+                    memberChoices.add(resolveLayoutVariants(args[j], longIs64Bit, wcharBytes));
+                }
+                List<ResolvedLayout> out = new ArrayList<>();
+                for (List<ResolvedLayout> members : cartesian(memberChoices)) {
+                    out.add(buildUnion(members, explicitSize, explicitAlign));
+                }
+                yield out;
+            }
+            case "platformLayout" -> {
+                List<ResolvedLayout> out = new ArrayList<>();
+                for (int j = 0; j < args.length; j += 2) {
+                    String cond = (String) args[j];
+                    ConstantDesc target = args[j + 1];
+                    if (target.equals(ConstantDescs.NULL)) {
+                        continue;
+                    }
+                    if (!matches64BitProfile(cond, longIs64Bit)) {
+                        continue;
+                    }
+                    out.addAll(resolveLayoutVariants(target, longIs64Bit, wcharBytes));
+                }
+                yield out;
+            }
+            default -> throw new IllegalArgumentException("Unsupported layout bootstrap method: " + name);
+        };
+    }
+
+    private static ResolvedLayout buildNaturalStruct(List<ResolvedLayout> members) {
+        List<String> parts = new ArrayList<>(members.size() * 2 + 1);
+        long offset = 0L;
+        long maxAlign = 1L;
+        for (ResolvedLayout m : members) {
+            long align = m.align();
+            if (align > maxAlign) {
+                maxAlign = align;
+            }
+            long rem = offset % align;
+            if (rem != 0L) {
+                long pad = align - rem;
+                parts.add("padding(" + pad + ")");
+                offset += pad;
+            }
+            parts.add(m.expr());
+            offset += m.size();
+        }
+        long tailRem = offset % maxAlign;
+        if (tailRem != 0L) {
+            long pad = maxAlign - tailRem;
+            parts.add("padding(" + pad + ")");
+            offset += pad;
+        }
+        return new ResolvedLayout("struct(" + String.join(", ", parts) + ")", offset, maxAlign);
+    }
+
+    private static ResolvedLayout buildExternalStruct(long explicitSize, long explicitAlign,
+            long[] offsets, List<ResolvedLayout> members) {
+        List<String> parts = new ArrayList<>(members.size() * 2 + 1);
+        long cursor = 0L;
+        long memberMaxAlign = 1L;
+        for (int i = 0; i < members.size(); i++) {
+            long offset = offsets[i];
+            ResolvedLayout m = members.get(i);
+            if (m.align() > memberMaxAlign) {
+                memberMaxAlign = m.align();
+            }
+            if (offset > cursor) {
+                parts.add("padding(" + (offset - cursor) + ")");
+                cursor = offset;
+            }
+            parts.add(m.expr());
+            cursor += m.size();
+        }
+        long effectiveAlign = Math.max(memberMaxAlign, explicitAlign > 0L ? explicitAlign : 1L);
+        if (explicitSize > 0L) {
+            if (explicitSize > cursor) {
+                parts.add("padding(" + (explicitSize - cursor) + ")");
+                cursor = explicitSize;
+            }
+        } else {
+            long tailRem = cursor % effectiveAlign;
+            if (tailRem != 0L) {
+                long pad = effectiveAlign - tailRem;
+                parts.add("padding(" + pad + ")");
+                cursor += pad;
+            }
+        }
+        String expr = "struct(" + String.join(", ", parts) + ")";
+        if (explicitAlign > 0L && explicitAlign != memberMaxAlign) {
+            expr = "align(" + explicitAlign + ", " + expr + ")";
+        }
+        return new ResolvedLayout(expr, cursor, effectiveAlign);
+    }
+
+    private static ResolvedLayout buildUnion(List<ResolvedLayout> members, long explicitSize, long explicitAlign) {
+        List<String> parts = new ArrayList<>(members.size() + 1);
+        long maxSize = 0L;
+        long memberMaxAlign = 1L;
+        for (ResolvedLayout m : members) {
+            parts.add(m.expr());
+            if (m.size() > maxSize) {
+                maxSize = m.size();
+            }
+            if (m.align() > memberMaxAlign) {
+                memberMaxAlign = m.align();
+            }
+        }
+        long effectiveAlign = Math.max(memberMaxAlign, explicitAlign > 0L ? explicitAlign : 1L);
+        long targetSize;
+        if (explicitSize > 0L) {
+            targetSize = explicitSize;
+        } else {
+            long rem = maxSize % effectiveAlign;
+            targetSize = rem == 0L ? maxSize : maxSize + (effectiveAlign - rem);
+        }
+        if (targetSize > maxSize) {
+            parts.add("padding(" + targetSize + ")");
+        }
+        String expr = "union(" + String.join(", ", parts) + ")";
+        if (explicitAlign > 0L && explicitAlign != memberMaxAlign) {
+            expr = "align(" + explicitAlign + ", " + expr + ")";
+        }
+        return new ResolvedLayout(expr, targetSize, effectiveAlign);
+    }
+
+    private static ResolvedLayout storageLayout(String asTypeName, boolean longIs64Bit, int wcharBytes) {
+        return switch (asTypeName) {
+            case "stdc_char", "stdc_signed_char", "stdc_unsigned_char", "s8", "u8" -> new ResolvedLayout("jbyte", 1L, 1L);
+            case "stdc_short", "s16", "stdc_unsigned_short", "u16" -> new ResolvedLayout("jshort", 2L, 2L);
+            case "stdc_int", "stdc_unsigned_int", "s32", "u32" -> new ResolvedLayout("jint", 4L, 4L);
+            case "stdc_long", "stdc_unsigned_long" -> longIs64Bit
+                    ? new ResolvedLayout("long", 8L, 8L)
+                    : new ResolvedLayout("long", 4L, 4L);
+            case "stdc_long_long", "stdc_unsigned_long_long", "s64", "u64", "off_t",
+                    "intptr", "uintptr", "ssize_t", "size_t" ->
+                new ResolvedLayout("jlong", 8L, 8L);
+            case "stdc_bool" -> new ResolvedLayout("jboolean", 1L, 1L);
+            case "stdc_wchar_t" -> new ResolvedLayout("wchar_t", wcharBytes, wcharBytes);
+            case "f32" -> new ResolvedLayout("jfloat", 4L, 4L);
+            case "f64" -> new ResolvedLayout("jdouble", 8L, 8L);
+            case "ptr" -> new ResolvedLayout("void*", 8L, 8L);
+            default -> throw new IllegalArgumentException("Unknown storage AsType: " + asTypeName);
+        };
+    }
+
+    private static ResolvedLayout valueLayout(String kind, boolean longIs64Bit, int wcharBytes) {
+        return switch (kind) {
+            case "JAVA_BYTE" -> new ResolvedLayout("jbyte", 1L, 1L);
+            case "JAVA_SHORT", "JAVA_CHAR" -> new ResolvedLayout("jshort", 2L, 2L);
+            case "JAVA_INT" -> new ResolvedLayout("jint", 4L, 4L);
+            case "JAVA_LONG" -> new ResolvedLayout("jlong", 8L, 8L);
+            case "JAVA_FLOAT" -> new ResolvedLayout("jfloat", 4L, 4L);
+            case "JAVA_DOUBLE" -> new ResolvedLayout("jdouble", 8L, 8L);
+            case "JAVA_BOOLEAN" -> new ResolvedLayout("jboolean", 1L, 1L);
+            case "ADDRESS" -> new ResolvedLayout("void*", 8L, 8L);
+            case "JAVA_SHORT_UNALIGNED", "JAVA_CHAR_UNALIGNED" -> new ResolvedLayout("align(1, jshort)", 2L, 1L);
+            case "JAVA_INT_UNALIGNED" -> new ResolvedLayout("align(1, jint)", 4L, 1L);
+            case "JAVA_LONG_UNALIGNED" -> new ResolvedLayout("align(1, jlong)", 8L, 1L);
+            case "JAVA_FLOAT_UNALIGNED" -> new ResolvedLayout("align(1, jfloat)", 4L, 1L);
+            case "JAVA_DOUBLE_UNALIGNED" -> new ResolvedLayout("align(1, jdouble)", 8L, 1L);
+            case "ADDRESS_UNALIGNED" -> new ResolvedLayout("align(1, void*)", 8L, 1L);
+            case "long" -> longIs64Bit ? new ResolvedLayout("long", 8L, 8L) : new ResolvedLayout("long", 4L, 4L);
+            case "wchar_t" -> new ResolvedLayout("wchar_t", wcharBytes, wcharBytes);
+            default -> throw new IllegalArgumentException("Unsupported ValueLayout kind: " + kind);
+        };
+    }
+
+    private static boolean matches64BitProfile(String condition, boolean longIs64Bit) {
+        if (condition == null || condition.isEmpty() || condition.equals("*")) {
+            return true;
+        }
+        for (String clause : condition.split(";")) {
+            String trimmed = clause.trim();
+            if (trimmed.isEmpty() || trimmed.equals("*")) {
+                continue;
+            }
+            int eq = trimmed.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String key = trimmed.substring(0, eq).trim();
+            String spec = trimmed.substring(eq + 1).trim();
+            if ("cpu".equals(key)) {
+                if (!matchesAny64BitCpu(spec)) {
+                    return false;
+                }
+            } else if ("os".equals(key)) {
+                if (longIs64Bit) {
+                    if (!matchesAnyUnixOs(spec)) {
+                        return false;
+                    }
+                } else {
+                    if (!matchesWindowsOs(spec)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean matchesAny64BitCpu(String spec) {
+        for (String cpu : List.of("x64", "aarch64", "ppc", "ppcle", "s390", "riscv", "mips64", "mips64el")) {
+            if (matchesTokenList(spec, cpu)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesAnyUnixOs(String spec) {
+        for (String os : List.of("LINUX", "MAC", "AIX", "SOLARIS", "Z", "OTHER")) {
+            if (matchesTokenList(spec, os)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesWindowsOs(String spec) {
+        return matchesTokenList(spec, "WINDOWS");
+    }
+
+    private static boolean matchesTokenList(String spec, String candidate) {
+        if (spec.isEmpty() || spec.equals("*")) {
+            return true;
+        }
+        boolean hasPositive = false;
+        boolean matchedPositive = false;
+        for (String raw : spec.split(",")) {
+            String tok = raw.trim();
+            if (tok.isEmpty()) {
+                continue;
+            }
+            if (tok.startsWith("!")) {
+                if (tok.substring(1).trim().equalsIgnoreCase(candidate)) {
+                    return false;
+                }
+            } else {
+                hasPositive = true;
+                if (tok.equals("*") || tok.equalsIgnoreCase(candidate)) {
+                    matchedPositive = true;
+                }
+            }
+        }
+        return !hasPositive || matchedPositive;
+    }
+
+    private static <T> List<List<T>> cartesian(List<List<T>> lists) {
+        List<List<T>> acc = List.of(List.of());
+        for (List<T> group : lists) {
+            if (group.isEmpty()) {
+                return List.of();
+            }
+            List<List<T>> next = new ArrayList<>(acc.size() * group.size());
+            for (List<T> prefix : acc) {
+                for (T item : group) {
+                    List<T> combined = new ArrayList<>(prefix.size() + 1);
+                    combined.addAll(prefix);
+                    combined.add(item);
+                    next.add(combined);
+                }
+            }
+            acc = next;
+        }
+        return acc;
     }
 
     private static IllegalArgumentException invalid(String desc) {

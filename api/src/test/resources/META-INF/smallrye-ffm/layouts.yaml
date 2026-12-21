@@ -1,0 +1,49 @@
+structs:
+  io.smallrye.ffm.test.StructBasicTest$ExtBox:
+    rules:
+      - os: '*'
+        size: 24
+        members:
+          a: { offset: 0, as: s32 }
+          b: { offset: 16, as: s64 }
+  io.smallrye.ffm.test.StructBasicTest$HostUnsupported:
+    rules:
+      - os: '*'
+        unsupported: true
+  io.smallrye.ffm.test.LibcStructIntegrationTest$StructTm:
+    rules:
+      - os: MAC,LINUX
+        cpu: x64,aarch64,ppc,ppcle,s390,riscv
+        size: 56
+        members:
+          tm_sec: { offset: 0, as: stdc_int }
+          tm_min: { offset: 4, as: stdc_int }
+          tm_hour: { offset: 8, as: stdc_int }
+          tm_mday: { offset: 12, as: stdc_int }
+          tm_mon: { offset: 16, as: stdc_int }
+          tm_year: { offset: 20, as: stdc_int }
+          tm_wday: { offset: 24, as: stdc_int }
+          tm_yday: { offset: 28, as: stdc_int }
+          tm_isdst: { offset: 32, as: stdc_int }
+          tm_gmtoff: { offset: 40, as: stdc_long }
+          tm_zone: { offset: 48, as: ptr }
+      - os: WINDOWS
+        cpu: x64,aarch64
+        size: 36
+        members:
+          tm_sec: { offset: 0, as: stdc_int }
+          tm_min: { offset: 4, as: stdc_int }
+          tm_hour: { offset: 8, as: stdc_int }
+          tm_mday: { offset: 12, as: stdc_int }
+          tm_mon: { offset: 16, as: stdc_int }
+          tm_year: { offset: 20, as: stdc_int }
+          tm_wday: { offset: 24, as: stdc_int }
+          tm_yday: { offset: 28, as: stdc_int }
+          tm_isdst: { offset: 32, as: stdc_int }
+  io.smallrye.ffm.test.LibcStructIntegrationTest$UnmatchedPlatformStruct:
+    rules:
+      - os: Z
+        cpu: s390
+        size: 8
+        members:
+          onlyField: { offset: 0, as: s32 }

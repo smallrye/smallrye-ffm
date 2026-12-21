@@ -45,6 +45,15 @@ jobs:
           cache: 'maven'
           cache-dependency-path: '**/pom.xml'
 
+      - name: install smallrye-simple-ir (temporary)
+        shell: bash
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}${{ env.JAVA_HOME_25_ARM64 }}
+        run: |
+          mvn -q -N "io.takari:maven:${{env.IO_TAKARI_MAVEN_WRAPPER_VERSION}}:wrapper" "-Dmaven=${{env.MAVEN_VERSION}}"
+          git clone --depth 1 https://github.com/dmlloyd/smallrye-simple-ir.git "${RUNNER_TEMP}/smallrye-simple-ir"
+          ./mvnw -B -ntp install --file "${RUNNER_TEMP}/smallrye-simple-ir/pom.xml"
+
       - name: build with maven
         run: |
           mvn -q -N "io.takari:maven:${{env.IO_TAKARI_MAVEN_WRAPPER_VERSION}}:wrapper" "-Dmaven=${{env.MAVEN_VERSION}}"

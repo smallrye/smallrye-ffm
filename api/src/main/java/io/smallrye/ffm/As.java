@@ -13,7 +13,7 @@ import java.lang.annotation.Target;
  * the native function is linked with the specified return type and its return value is discarded.
  */
 @Retention(CLASS)
-@Target({ PARAMETER, METHOD })
+@Target({ METHOD, TYPE_USE })
 public @interface As {
     /**
      * {@return the type to link as}
